@@ -1,0 +1,338 @@
+---
+title: "Hill Climbing: Portfolio Optimization"
+author: "Connor Kruger"
+date: today
+jupyter: wmmsba   # the Jupyter kernel for the WMMSBA conda environment
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    theme: cosmo
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+editor: visual
+---
+
+## How to use this file
+
+For this assignment you will:
+
+1.  Put your name(s) in the `author:` field above. You may work with one other person; turn in one assignment on **Gradescope**. Once one person submits, they can add their teammate to the submission.
+
+2.  Run the chunks **in order, top to bottom**.
+
+3.  Do **Q1** (choose 5 stocks), run **Q2** (baseline), then **Q3** (change as many modeling choices as you can and justify each one). Fill in the answer blocks as you go.
+
+4.  Render to HTML to confirm everything runs. In a terminal, first `cd` to the folder that contains this file, then render it by name:
+
+    ``` bash
+    cd path/to/your/folder
+    quarto render HW_HC.qmd
+    ```
+
+    Always include the file name. Running `quarto render` by itself gives the error "The specified directory ('.') is not a Quarto project." If you renamed the file, use your file's name instead of `HW_HC.qmd`.
+
+5.  Submit the `.qmd` on **Gradescope**.
+
+> **Only the chunks marked "students edit" are yours to change.** The engine (data fetch, portfolio performance, ARIMA forecast, expected returns, hill climb) is provided — read it to understand the logic, but leave it as-is. Your task is to improve the model by adjusting choices and parameters, not to rewrite it.
+
+## Overview
+
+This is a simplified **hill climbing** portfolio optimizer. It downloads price history for five stocks, forecasts each stock's expected daily return with an **ARIMA** model, builds a covariance matrix from the returns, and then hill-climbs over the portfolio weights to **maximize the annualized Sharpe ratio** (return per unit of risk). To keep things simple, the Sharpe ratio here assumes a risk-free rate of 0. You may use AI to help you understand the finance components.
+
+## Q1 — Choose your stocks *(10 pts, students edit)*
+
+Edit the `stocks` list to five tickers of your choice, then list them in the answer block.
+
+```{python}
+#| label: q1-stocks
+stocks = ['NVDA', 'XOM', 'MS', 'JPM', 'META']
+```
+
+> **My five stocks:** NVDA (NVIDIA), XOM (ExxonMobil), MS (Morgan Stanley), JPM (JPMorgan Chase), META (Meta Platforms)
+
+## Setup
+
+```{python}
+import yfinance as yf
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import time
+from statsmodels.tsa.arima.model import ARIMA
+import warnings
+warnings.filterwarnings("ignore")
+```
+
+## Baseline parameters *(instructor sets — change only in Q3)*
+
+```{python}
+# Historical window (2 years)
+start_date = '2023-12-01'
+end_date   = '2025-12-01'
+
+# Baseline forecasting choices
+ARIMA_ORDER      = (1, 1, 1)   # (p, d, q)
+FORECAST_HORIZON = 126         # ~6 months of trading days
+
+# Random seed: hill climbing starts from random weights and takes random steps.
+# Fixing the seed makes your numbers the same every time you render, and gives
+# the baseline and improved runs the same starting point.
+SEED = 42
+```
+
+## Engine *(provided — do not change)*
+
+```{python}
+# Fetch closing prices, with columns in the SAME order as `stocks`
+# (yfinance returns tickers sorted alphabetically, so we reorder them)
+def fetch_data(stocks, start_date, end_date):
+    data = yf.download(stocks, start=start_date, end=end_date,
+                       auto_adjust=True, progress=False)
+    prices = data['Close'][stocks]
+    missing = [s for s in stocks if prices[s].isna().all()]
+    if missing:
+        raise ValueError(f"No price data downloaded for {missing}. "
+                         "Check the ticker spelling and try again.")
+    return prices
+
+# Portfolio performance: annualized return, risk, and Sharpe ratio (risk-free rate = 0)
+def portfolio_performance(weights, mean_returns, cov_matrix):
+    returns = np.sum(mean_returns * weights) * 252
+    risk = np.sqrt(np.dot(weights.T, np.dot(cov_matrix, weights))) * np.sqrt(252)
+    if risk == 0:
+        sharpe_ratio = -np.inf
+    else:
+        sharpe_ratio = returns / risk
+    return returns, risk, sharpe_ratio
+
+# ARIMA helper: average forecast daily return over `horizon` trading days
+def arima_forecast_mean(series, order=(1, 1, 1), horizon=126):
+    """
+    p: dependence on recent returns
+    d: differencing to stabilize the series
+    q: adjustment for recent forecast errors
+    Returns the average predicted daily return over the next `horizon` days.
+    """
+    series = np.asarray(series)
+    model = ARIMA(series, order=order)
+    model_fit = model.fit()
+    fc = model_fit.forecast(steps=horizon)
+    return float(np.mean(fc))
+
+# Expected returns per stock. `method` selects the modeling choice for Q3:
+#   "arima" (default) | "hist" (historical mean) | "blend" (alpha*ARIMA + (1-alpha)*hist)
+def expected_returns(returns, stocks, method="arima", order=(1, 1, 1),
+                     horizon=126, alpha=0.5):
+    mu = []
+    for s in stocks:
+        series = returns[s].dropna()
+        hist_mean = series.mean()
+        if len(series) < 30:            # rare edge case: too little data for ARIMA
+            mu.append(hist_mean)
+        elif method == "hist":
+            mu.append(hist_mean)
+        elif method == "arima":
+            mu.append(arima_forecast_mean(series, order, horizon))
+        elif method == "blend":
+            arima_mu = arima_forecast_mean(series, order, horizon)
+            mu.append(alpha * arima_mu + (1 - alpha) * hist_mean)
+        else:
+            raise ValueError("method must be 'arima', 'hist', or 'blend'")
+    return np.array(mu)
+
+# Hill Climbing over portfolio weights (maximize Sharpe)
+def hc(mean_returns, cov_matrix, max_iterations=1000):
+    num_assets = len(mean_returns)
+    current_weights = np.random.random(num_assets)
+    current_weights /= np.sum(current_weights)
+    _, _, current_sharpe = portfolio_performance(current_weights, mean_returns, cov_matrix)
+
+    score_history = [current_sharpe]   # best Sharpe so far, recorded at EVERY iteration
+    iteration = 0
+    while iteration < max_iterations:
+        neighbor_weights = current_weights + np.random.normal(0, 0.01, num_assets)
+        neighbor_weights = np.clip(neighbor_weights, 0, 1)      # keep weights in [0, 1]
+        neighbor_weights /= np.sum(neighbor_weights)            # normalize to sum to 1
+
+        _, _, neighbor_sharpe = portfolio_performance(neighbor_weights, mean_returns, cov_matrix)
+
+        if neighbor_sharpe > current_sharpe:                   # only move to a better neighbor
+            current_weights, current_sharpe = neighbor_weights, neighbor_sharpe
+
+        score_history.append(current_sharpe)
+        iteration += 1
+
+    return current_weights, current_sharpe, score_history
+
+# Small helper to print a run's results consistently
+def report(stocks, weights, sharpe, secs):
+    print("Optimized Portfolio using Hill Climbing:")
+    for i, stock in enumerate(stocks):
+        print(f"{stock}: {weights[i]:.4f}")
+    print(f"Best Sharpe Ratio: {sharpe:.4f}")
+    print(f"Execution time: {secs:.6f} seconds")
+```
+
+## Q2 — Baseline model *(20 pts)*
+
+Run the model as-is with your five stocks (ARIMA(1,1,1), 126-day horizon, 2-year window). Do **not** change parameters yet.
+
+```{python}
+#| label: q2-baseline
+prices = fetch_data(stocks, start_date, end_date)
+returns = prices.pct_change(fill_method=None).dropna()
+cov_matrix = returns.cov()
+
+mean_returns = expected_returns(returns, stocks, method="arima",
+                                order=ARIMA_ORDER, horizon=FORECAST_HORIZON)
+
+np.random.seed(SEED)
+t0 = time.time()
+best_weights, best_sharpe, score_history = hc(mean_returns, cov_matrix)
+secs = time.time() - t0
+
+report(stocks, best_weights, best_sharpe, secs)
+
+plt.figure(figsize=(10, 6))
+plt.plot(score_history, linestyle='-', color='b', label='Best Sharpe ratio so far')
+plt.title("Hill Climbing Progress — Baseline")
+plt.xlabel("Iteration")
+plt.ylabel("Sharpe Ratio")
+plt.grid(True)
+plt.legend()
+plt.show()
+```
+
+> **Baseline results *(10 pts)* —** final weights: NVDA 14.50%, XOM 0.00%, MS 21.38%, JPM 64.12%, META 0.00% • best Sharpe ratio: 1.8142 • runtime: 0.143510 seconds
+>
+> **Brief comment on the portfolio *(10 pts)*:** The baseline puts most of the money in JPM (64.1%), then into MS (21.4%) and NVDA (14.5%), and gives XOM and META nothing. The hill climber chases whichever stocks the ARIMA model forecasts to earn the most per unit of risk, so a stock with a weak or negative forecast gets pushed toward zero no matter how good the company is. My picks also aren't very diversified. For example, MS and JPM are both large banks and NVDA and META are both large tech names, so each pair tends to move together, and XOM is the only stock from a really different sector. I think there is room to improve, because ARIMA(1,1,1) differences returns that are already stationary, so the forecasts lean too much on the last few days of returns.
+
+## Q3 — Improve the model *(70 pts, students edit)*
+
+Improve the model's inputs by modifying **as many of the following as you can**, and justify **each** change:
+
+- **A. Historical time frame** — change `imp_start` / `imp_end` (e.g., 3 years, 6 months). This changes both the expected returns and the covariance matrix.
+- **B. ARIMA order** — set `imp_order` (e.g., `(1,0,1)`, `(2,0,1)`, `(1,1,0)`).
+- **C. Forecast horizon** — set `imp_horizon` (e.g., 63, 252, 504 trading days).
+- **D. Historical mean** — set `imp_method = "hist"` (the ARIMA forecast is replaced by each stock's average daily return over the window).
+- **E. Blend** — set `imp_method = "blend"`; combines `imp_alpha * ARIMA + (1 - imp_alpha) * hist`.
+
+Change the knobs below, run, and record your results.
+
+> **Which changes can be combined?** `imp_method` holds only one value, so D and E cannot both be used. With D (`"hist"`), ARIMA is not used at all, so the ARIMA order (B) and horizon (C) have no effect. The largest combination is therefore **A + B + C + E** (with your choice of `imp_alpha`).
+>
+> **Tip:** When you change several things at once, it is hard to tell which change caused the result. Try each change on its own first (re-run this chunk after each one and note the Sharpe ratio), then combine the ones that help.
+
+```{python}
+#| label: q3-improve
+# ---- Change AS MANY of these from the baseline as you can; justify each ----
+imp_start   = '2022-12-01'        # A: 3-year window instead of 2 years (same end date)
+imp_end     = end_date
+imp_order   = (1, 0, 1)           # B: no differencing, since returns are already stationary
+imp_horizon = 252                 # C: one trading year, matching the annualized Sharpe
+imp_method  = "blend"             # E: blend ARIMA with the historical mean
+imp_alpha   = 0.5                 # equal weight on ARIMA and the historical mean
+# ------------------------------------------------------------------------
+
+imp_prices = fetch_data(stocks, imp_start, imp_end)
+imp_returns = imp_prices.pct_change(fill_method=None).dropna()
+imp_cov = imp_returns.cov()
+
+imp_mu = expected_returns(imp_returns, stocks, method=imp_method,
+                          order=imp_order, horizon=imp_horizon, alpha=imp_alpha)
+
+np.random.seed(SEED)
+t0 = time.time()
+imp_weights, imp_sharpe, imp_history = hc(imp_mu, imp_cov)
+imp_secs = time.time() - t0   # separate name so the baseline runtime in `secs` is kept
+
+report(stocks, imp_weights, imp_sharpe, imp_secs)
+
+plt.figure(figsize=(10, 6))
+plt.plot(score_history, linestyle='--', color='gray', label='Baseline')
+plt.plot(imp_history, linestyle='-', color='b', label='Improved model')
+plt.title("Hill Climbing Progress — Baseline vs. Improved Model")
+plt.xlabel("Iteration")
+plt.ylabel("Sharpe Ratio")
+plt.grid(True)
+plt.legend()
+plt.show()
+```
+
+### Side-by-side comparison *(provided — do not change)*
+
+```{python}
+#| label: q3-compare
+comparison = pd.DataFrame({
+    "Baseline exp. daily return": mean_returns,
+    "Improved exp. daily return": imp_mu,
+    "Baseline weight": best_weights,
+    "Improved weight": imp_weights,
+}, index=stocks)
+print(comparison.round(4).to_string())
+print(f"\nSharpe ratio — baseline: {best_sharpe:.4f}   improved: {imp_sharpe:.4f}")
+
+x = np.arange(len(stocks))
+plt.figure(figsize=(10, 5))
+plt.bar(x - 0.2, best_weights, width=0.4, color='gray', label='Baseline')
+plt.bar(x + 0.2, imp_weights, width=0.4, color='b', label='Improved model')
+plt.xticks(x, stocks)
+plt.ylabel("Portfolio weight")
+plt.title("Portfolio Weights — Baseline vs. Improved Model")
+plt.legend()
+plt.show()
+```
+
+### Testing each change on its own *(students edit)*
+
+Following the tip above, this chunk runs each change by itself with everything else left at the baseline, using the same seed, so I can see which change does what. D (historical mean) is included only for comparison, since I used E in the final model.
+
+```{python}
+#| label: q3-one-at-a-time
+def sharpe_for(rets, method, order, horizon, alpha=0.5):
+    mu = expected_returns(rets, stocks, method=method, order=order,
+                          horizon=horizon, alpha=alpha)
+    np.random.seed(SEED)
+    _, s, _ = hc(mu, rets.cov())
+    return s
+
+alone = {
+    "A. Time frame":       sharpe_for(imp_returns, "arima", ARIMA_ORDER, FORECAST_HORIZON),
+    "B. ARIMA order":      sharpe_for(returns, "arima", imp_order, FORECAST_HORIZON),
+    "C. Forecast horizon": sharpe_for(returns, "arima", ARIMA_ORDER, imp_horizon),
+    "D. Historical mean":  sharpe_for(returns, "hist", ARIMA_ORDER, FORECAST_HORIZON),
+    "E. Blend":            sharpe_for(returns, "blend", ARIMA_ORDER, FORECAST_HORIZON, imp_alpha),
+}
+alone_df = pd.DataFrame({"Sharpe (change alone)": alone})
+alone_df["Change vs. baseline"] = alone_df["Sharpe (change alone)"] - best_sharpe
+print(f"Baseline Sharpe: {best_sharpe:.4f}\n")
+print(alone_df.round(4).to_string())
+
+used = alone_df.drop(index="D. Historical mean")
+biggest = used["Change vs. baseline"].abs().idxmax()
+weight_shift = pd.Series(imp_weights - best_weights, index=stocks)
+print(f"\nChange that mattered most on its own: {biggest}")
+print(f"Biggest weight shift: {weight_shift.abs().idxmax()} "
+      f"({weight_shift[weight_shift.abs().idxmax()]:+.4f})")
+```
+
+> **My changes and justifications *(40 pts: 10 per change)*:**
+>
+> - **A. Time frame:** 2022-12-01 to 2025-12-01, which is three years. I felt that two years is a pretty small sample, so an extra year of data should give more stable estimates of returns and how the stocks move together. The Sharpe ratio with this change alone was 1.8318
+> - **B. ARIMA order:** (1, 0, 1), because returns are already stationary, so differencing them again (d = 1) is unnecessary and makes the forecast chase the last few days. With d = 0 the forecast settles back toward each stock's average. The Sharpe ratio with this change alone was 2.0479
+> - **C. Forecast horizon:** 252 days, because the Sharpe ratio is annualized with 252 days, so a one-year forecast lines up with what we're measuring. The Sharpe ratio with this change alone was 1.8135
+> - **E. Blend** (`imp_alpha` = 0.5): I chose this because ARIMA forecasts are noisy and the historical mean ignores recent trends, so averaging the two balances them out. I picked this over D because it can be combined with B and C. The Sharpe ratio with this change alone was 1.9118
+>
+> **Final combined model *(10 pts)* —** final weights: NVDA 26.79%, XOM 0.00%, MS 0.00%, JPM 45.89%, META 27.32% • best Sharpe ratio: 2.1989 • runtime: 0.1183 seconds
+>
+> **What happened vs. baseline *(20 pts)*:** Combining all four changes raised the Sharpe ratio from 1.8142 to 2.1989, and the portfolio looks quite different. META went from 0% to 27.3%, the biggest shift of any stock, and NVDA almost doubled from 14.5% to 26.8%. MS dropped from 21.4% to 0%, and JPM fell from 64.1% to 45.9% but is still the largest holding. XOM stayed at 0% in both models because its expected return is tiny (about 0.03–0.05% a day), so it adds risk without adding much return. The change that mattered most on its own was the ARIMA order (B), which raised the Sharpe ratio by 0.2337. I think that's because d = 1 was making the forecasts lean on the last few days of returns. META's baseline forecast was only 0.11% a day, but once the forecasts settled toward each stock's average, META's jumped to 0.25%, which is why the optimizer started buying it. The historical mean (D) gave almost the same Sharpe ratio as B (2.0468), which backs this up, since both push the forecasts toward the long-run average. The forecast horizon (C) barely did anything on its own (−0.0008), because with d = 1 the forecast is nearly flat, so averaging it over more days doesn't change much. The longer time window (A) helped only a little (+0.0175). 
+
+## Submitting your file
+
+All of your edits live in this `.qmd`, so this file **is** your submission. Render it to confirm everything runs, then upload the `.qmd` to **Gradescope**. If you worked with a partner, submit once and add your partner to the submission in Gradescope.
+
+
